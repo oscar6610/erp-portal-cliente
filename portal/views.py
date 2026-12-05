@@ -4,10 +4,8 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
-from django.db import connection
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 from .models import Cliente, DetallePedido, Pedido, Producto
@@ -19,35 +17,14 @@ def catalogo(request):
     categoria = request.GET.get("categoria", "")
     marca = request.GET.get("marca", "")
 
-    sql = (
-        "SELECT id, codigo, nombre, categoria, marca, precio, stock "
-        "FROM portal_producto WHERE activo = 1"
-    )
+    productos = Producto.objects.filter(activo=True)
     if categoria:
-        sql += " AND categoria = '%s'" % categoria
+        productos = productos.filter(categoria=categoria)
     if marca:
-        sql += " AND marca = '%s'" % marca
+        productos = productos.filter(marca=marca)
     if q:
-        sql += " AND (nombre LIKE '%%%s%%' OR codigo LIKE '%%%s%%')" % (q, q)
-    sql += " ORDER BY nombre"
-
-    with connection.cursor() as cursor:
-        cursor.execute(sql)
-        filas = cursor.fetchall()
-
-    productos = [
-        {
-            "id": fila[0],
-            "codigo": fila[1],
-            "nombre": fila[2],
-            "categoria": fila[3],
-            "marca": fila[4],
-            "precio": fila[5],
-            "stock": fila[6],
-        }
-        for fila in filas
-    ]
-
+        productos = productos.filter(nombre__icontains=q) | productos.filter(codigo__icontains=q)
+    productos = productos.order_by("nombre")
     return render(
         request,
         "portal/catalogo.html",
@@ -178,7 +155,6 @@ def registro(request):
     return render(request, "portal/registro.html", {"error": error})
 
 
-@csrf_exempt
 def login(request):
     """Inicio de sesion de un cliente."""
     error = None
@@ -190,6 +166,7 @@ def login(request):
 
         cliente = Cliente.objects.filter(rut=rut).first()
         if cliente and cliente.password and check_password(clave, cliente.password):
+            request.session.cycle_key()
             request.session["cliente_id"] = cliente.id
             request.session["cliente_nombre"] = cliente.nombre
             if siguiente:
@@ -224,10 +201,8 @@ def sugerencias(request):
     resultados = []
 
     if len(termino) >= 3:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT nombre FROM portal_producto WHERE activo = 1 AND nombre LIKE '%%%s%%' LIMIT 5" % termino
-            )
-            resultados = [fila[0] for fila in cursor.fetchall()]
-
+        resultados = list(
+            Producto.objects.filter(activo=True, nombre__icontains=termino)
+            .values_list("nombre", flat=True)[:5]
+        )
     return JsonResponse({"termino": termino, "resultados": resultados})
