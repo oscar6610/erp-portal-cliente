@@ -1,0 +1,34 @@
+﻿rules:
+  - id: local-no-dynamic-python-evaluation
+    languages: [python]
+    paths:
+      include: [config/**/*.py, portal/**/*.py, manage.py]
+    message: Evita evaluar código Python construido dinámicamente.
+    severity: ERROR
+    metadata: {category: security, policy_version: 1.0.0, purpose: defensive-sast}
+    patterns:
+      - pattern-either: [{pattern: eval(...)}, {pattern: exec(...)}]
+  - id: local-no-shell-true
+    languages: [python]
+    paths:
+      include: [config/**/*.py, portal/**/*.py, manage.py]
+    message: No invoques procesos con shell=True; usa argumentos estructurados.
+    severity: ERROR
+    metadata: {category: security, policy_version: 1.0.0, purpose: defensive-sast}
+    pattern: subprocess.$FUNC(..., shell=True, ...)
+  - id: local-no-hardcoded-private-key
+    languages: [python]
+    paths:
+      include: [config/**/*.py, portal/**/*.py, manage.py]
+    message: No incrustes material de clave privada en el código fuente.
+    severity: ERROR
+    metadata: {category: secrets, policy_version: 1.0.0, purpose: defensive-sast}
+    pattern-regex: '(?s)-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
+  - id: local-fixed-marker-test
+    languages: [generic]
+    paths:
+      include: [tests/semgrep-policy-marker.py]
+    message: Marcador fijo inocuo para verificar que la policy local se carga.
+    severity: INFO
+    metadata: {category: test, policy_version: 1.0.0, purpose: defensive-sast-policy-check}
+    pattern: ERP45_SEMGREP_MARKER_INOCUO
