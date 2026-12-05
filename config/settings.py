@@ -15,7 +15,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BASE_DIR / ".env")
+if os.environ.get("DJANGO_SETTINGS_MODULE") != "config.settings_production":
+    load_dotenv(BASE_DIR / ".env")
 
 from pathlib import Path
 
