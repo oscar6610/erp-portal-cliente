@@ -1,0 +1,173 @@
+﻿name: CI defensivo
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    env:
+      DJANGO_SETTINGS_MODULE: config.settings
+      DJANGO_SECRET_KEY: ci-only-synthetic-key-not-for-production
+      DJANGO_DEBUG: "0"
+      DB_ENGINE: sqlite
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with: {python-version: "3.12"}
+      - run: python -m pip install --requirement requirements.txt
+      - run: python manage.py test --noinput
+  sast:
+    name: SAST
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    env: {SEMGREP_VERSION: 1.188.0}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with: {python-version: "3.12"}
+      - name: Crear venv aislado e instalar Semgrep
+        shell: bash
+        run: |
+          set -o errexit -o nounset -o pipefail
+          work_dir="$(mktemp -d "${RUNNER_TEMP%/}/semgrep.XXXXXX")"
+          tool_dir="${work_dir}/venv"
+          "${pythonLocation}/bin/python" -I -m venv "${tool_dir}"
+          unset PYTHONPATH PYTHONHOME
+          "${tool_dir}/bin/python" -I -m pip install --disable-pip-version-check "semgrep==${SEMGREP_VERSION}"
+          echo "SEMGREP_WORK_DIR=${work_dir}" >> "${GITHUB_ENV}"
+      - name: Ejecutar SAST y crear agregado
+        id: scan
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o errexit -o nounset -o pipefail
+          work_dir="${SEMGREP_WORK_DIR}"
+          snapshot="${work_dir}/source"
+          mkdir "${snapshot}"
+          manifest="${work_dir}/tracked-manifest.json"
+          raw="${work_dir}/semgrep.json"
+          aggregate="${work_dir}/semgrep-summary.json"
+          version_file="${work_dir}/semgrep-version.txt"
+          version_stderr="${work_dir}/semgrep-version.stderr"
+          semgrep_bin="${work_dir}/venv/bin/semgrep"
+          test -x "${semgrep_bin}"
+          "${semgrep_bin}" --version > "${version_file}" 2> "${version_stderr}"
+          repo_root="${GITHUB_WORKSPACE}"
+          cd "${RUNNER_TEMP}"
+          "${pythonLocation}/bin/python" -I - "${repo_root}" "${snapshot}" "${manifest}" <<'PY'
+          import json, pathlib, shutil, stat, subprocess, sys
+          repo, snapshot, manifest = map(pathlib.Path, sys.argv[1:])
+          marker = "tests/semgrep-policy-marker.py"
+          def fail(message): raise SystemExit(message)
+          def checked(value):
+              if not value or chr(92) in value or any(ord(char) < 32 or ord(char) == 127 for char in value) or any(p in ("", ".", "..") for p in value.split("/")): fail(f"Ruta invalida: {value!r}")
+              return pathlib.PurePosixPath(*value.split("/"))
+          def safe(root, rel):
+              cur = root
+              for part in rel.parts:
+                  cur /= part
+                  if stat.S_ISLNK(cur.lstat().st_mode): fail(f"Symlink en ruta: {rel}")
+          listed = subprocess.run(["git", "ls-files", "-z", "--", "./config", "./portal", "./manage.py", "./" + marker], cwd=repo, check=True, stdout=subprocess.PIPE).stdout.split(b"\0")
+          paths, excluded = [], 0
+          for item in listed:
+              if not item: continue
+              name = item.decode("utf-8"); rel = checked(name)
+              if not (name == "manage.py" or name == marker or name.startswith(("config/", "portal/"))) or not name.endswith(".py"): continue
+              safe(repo, rel); source = repo / pathlib.Path(*rel.parts); info = source.lstat()
+              if not stat.S_ISREG(info.st_mode): fail(f"No es regular: {name}")
+              if rel.name == "__init__.py" and info.st_size == 0: excluded += 1; continue
+              if info.st_size == 0: fail(f"Python vacio: {name}")
+              dest = snapshot / pathlib.Path(*rel.parts); dest.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(source, dest); paths.append("./" + name)
+          paths = sorted(set(paths))
+          if not paths: fail("SAST sin cobertura")
+          manifest.write_text(json.dumps({"paths": paths, "excluded_empty_init": excluded}, separators=(",", ":")) + "\n", encoding="utf-8")
+          PY
+          mapfile -t scan_paths < <("${pythonLocation}/bin/python" -I - "${manifest}" <<'PY'
+          import json, pathlib, sys
+          for path in json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["paths"]: print(path)
+          PY
+          )
+          test "${#scan_paths[@]}" -gt 0
+          set +e
+          scan_stdout="${work_dir}/semgrep.stdout"
+          scan_stderr="${work_dir}/semgrep.stderr"
+          cd "${snapshot}"
+          "${semgrep_bin}" scan --config "${repo_root}/.semgrep.yml" --metrics off --no-git-ignore --disable-nosem --json-output "${raw}" --strict --error -- "${scan_paths[@]}" > "${scan_stdout}" 2> "${scan_stderr}"
+          scanner_exit=$?
+          set -e
+          "${pythonLocation}/bin/python" -I - "${raw}" "${aggregate}" "${version_file}" "${manifest}" "${scanner_exit}" "${SEMGREP_VERSION}" <<'PY'
+          import json, os, pathlib, stat, sys
+          raw, aggregate, version_file, manifest = map(pathlib.Path, sys.argv[1:5]); exit_text, expected_version = sys.argv[5:7]; scanner_exit = int(exit_text)
+          def fail(message): raise SystemExit(message)
+          def normalize_path(value):
+              if not isinstance(value, str): fail(f"Ruta no textual: {value!r}")
+              value = value.replace(chr(92), "/")
+              if any(ord(char) < 32 or ord(char) == 127 for char in value): fail(f"Control en ruta: {value!r}")
+              if value.startswith("./"): value = value[2:]
+              if not value or value.startswith("/") or (len(value) >= 2 and value[1] == ":"): fail(f"Ruta no relativa: {value!r}")
+              parts = value.split("/")
+              if any(part == "" or part in (".", "..") for part in parts): fail(f"Ruta invalida: {value!r}")
+              return "/".join(parts)
+          def normalize_paths(values, label):
+              if not isinstance(values, list): fail(f"{label} invalido")
+              normalized = [normalize_path(value) for value in values]
+              if len(normalized) != len(set(normalized)): fail(f"Duplicado en {label}")
+              return sorted(normalized)
+          m = json.loads(manifest.read_text(encoding="utf-8")); expected = normalize_paths(m.get("paths"), "manifiesto"); excluded = m["excluded_empty_init"]
+          if not isinstance(excluded, int) or excluded < 0: fail("Conteo de init invalido")
+          if not raw.exists() or raw.is_symlink() or not stat.S_ISREG(raw.stat().st_mode): fail("Reporte no regular")
+          data = json.loads(raw.read_text(encoding="utf-8"))
+          if not isinstance(data, dict) or not {"results", "errors", "version"}.issubset(data): fail("Esquema Semgrep invalido")
+          if not isinstance(data["results"], list) or not isinstance(data["errors"], list) or data["version"] != expected_version: fail("Reporte/version inconsistente")
+          if version_file.read_text(encoding="utf-8").strip() != expected_version: fail("Version instalada inconsistente")
+          scanned = data.get("paths", {}).get("scanned") if isinstance(data.get("paths"), dict) else None
+          scanned_paths = normalize_paths(scanned, "paths.scanned")
+          if scanned_paths != expected: fail("Cobertura no coincide con manifiesto")
+          out = {"version": expected_version, "counts": {"findings": len(data["results"]), "errors": len(data["errors"])}, "coverage": {"expected_paths": len(expected), "scanned_paths": len(scanned_paths), "excluded_empty_init": excluded}}
+          aggregate.write_text(json.dumps(out, separators=(",", ":")) + "\n", encoding="utf-8")
+          pathlib.Path(os.environ["GITHUB_OUTPUT"]).write_text(f"aggregate<<EOF\n{aggregate}\nEOF\n", encoding="utf-8")
+          if scanner_exit or data["results"] or data["errors"]: fail("SAST detecto fallo, hallazgos o errores")
+          PY
+      - name: Publicar solo el agregado
+        id: artifact
+        if: always() && steps.scan.outputs.aggregate != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: semgrep-summary-${{ github.run_id }}
+          path: ${{ steps.scan.outputs.aggregate }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Confirmar escaneo y artefacto exitosos
+        if: always()
+        shell: bash
+        env:
+          SCAN_RESULT: ${{ steps.scan.outcome }}
+          ARTIFACT_RESULT: ${{ steps.artifact.outcome }}
+        run: |
+          set -o errexit -o nounset -o pipefail
+          test "${SCAN_RESULT}" = success
+          test "${ARTIFACT_RESULT}" = success
+  security-gate:
+    name: Security Gate
+    runs-on: ubuntu-latest
+    needs: [tests, sast]
+    if: always()
+    permissions: {contents: read}
+    steps:
+      - name: Exigir exito de pruebas, SAST y artefacto
+        shell: bash
+        env:
+          TESTS_RESULT: ${{ needs.tests.result }}
+          SAST_RESULT: ${{ needs.sast.result }}
+        run: |
+          set -o errexit -o nounset -o pipefail
+          test "${TESTS_RESULT}" = success
+          test "${SAST_RESULT}" = success
