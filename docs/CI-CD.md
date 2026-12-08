@@ -52,6 +52,20 @@ PostgreSQL gratuita, `buildCommand: ./build.sh` y
 `build.sh` instala dependencias, recolecta estáticos, aplica migraciones y carga
 el catálogo con `--solo-productos` (sin crear clientes ni contraseñas).
 
+### Token inicial de la API
+
+El servicio público necesita una credencial para el cliente móvil, pero la clave
+no puede viajar en el código ni en los registros de construcción. Se define
+`API_TOKEN_INICIAL` en el panel del proveedor (Render → *Environment*) y
+`build.sh` ejecuta:
+
+```
+python manage.py crear_token_api "cliente-movil" --desde-entorno
+```
+
+El comando guarda solo el hash y no imprime la clave; si el token ya existe, no
+lo modifica. Sin la variable, el despliegue continúa sin crear nada.
+
 ## 3. Configuración inicial (una sola vez)
 
 ### 3.1 Crear el servicio en Render

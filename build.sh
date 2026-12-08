@@ -17,4 +17,11 @@ python manage.py migrate --noinput
 echo "==> Cargando el catálogo de productos"
 python manage.py crear_datos_prueba --solo-productos
 
+# Token inicial del cliente móvil: la clave se toma de una variable de entorno
+# y nunca se imprime. Si la variable no existe, este paso se omite.
+if [ -n "${API_TOKEN_INICIAL:-}" ]; then
+  echo "==> Registrando el token inicial de la API"
+  python manage.py crear_token_api "cliente-movil" --desde-entorno
+fi
+
 echo "==> Construcción terminada"

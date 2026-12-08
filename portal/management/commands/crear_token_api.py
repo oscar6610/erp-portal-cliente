@@ -5,9 +5,11 @@ La clave se muestra una sola vez: en la base de datos solo queda su hash.
 Uso:
     python manage.py crear_token_api "cliente-movil-ventas"
     python manage.py crear_token_api "cliente-movil-ventas" --revocar
+    API_TOKEN_INICIAL=<clave> python manage.py crear_token_api "cliente-movil" --desde-entorno
 """
 
 import hashlib
+import os
 import secrets
 
 from django.core.management.base import BaseCommand, CommandError
@@ -27,6 +29,11 @@ class Command(BaseCommand):
             action="store_true",
             help="Desactiva el token existente en lugar de crear uno nuevo.",
         )
+        parser.add_argument(
+            "--desde-entorno",
+            action="store_true",
+            help="Toma la clave de la variable API_TOKEN_INICIAL y no la muestra.",
+        )
 
     def handle(self, *args, **opciones):
         nombre = opciones["nombre"].strip()
@@ -36,6 +43,25 @@ class Command(BaseCommand):
             if not actualizados:
                 raise CommandError(f"No existe un token con el nombre {nombre!r}.")
             self.stdout.write(self.style.SUCCESS(f"Token {nombre!r} revocado."))
+            return
+
+        if opciones["desde_entorno"]:
+            clave = os.environ.get("API_TOKEN_INICIAL", "").strip()
+            if len(clave) < 20:
+                raise CommandError(
+                    "API_TOKEN_INICIAL no esta definida o tiene menos de 20 caracteres."
+                )
+            if ApiToken.objects.filter(nombre=nombre, activo=True).exists():
+                self.stdout.write(f"El token {nombre!r} ya existe; no se modifica.")
+                return
+            ApiToken.objects.create(
+                nombre=nombre,
+                prefijo=clave[:8],
+                hash_clave=hashlib.sha256(clave.encode("utf-8")).hexdigest(),
+            )
+            self.stdout.write(self.style.SUCCESS(
+                f"Token {nombre!r} registrado desde la variable de entorno (sin mostrarlo)."
+            ))
             return
 
         if ApiToken.objects.filter(nombre=nombre, activo=True).exists():
