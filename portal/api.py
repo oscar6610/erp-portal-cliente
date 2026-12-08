@@ -8,6 +8,7 @@ exponen trazas internas.
 
 import hashlib
 import hmac
+from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.core.cache import cache
@@ -20,6 +21,15 @@ from .models import ApiToken, Pedido, Producto
 
 CABECERA_AUTORIZACION = "HTTP_AUTHORIZATION"
 LARGO_MAXIMO_TEXTO = 80
+
+# Ordenes permitidos: el parametro se resuelve contra esta lista y nunca se
+# concatena en el order_by.
+ORDENES = {
+    "nombre": "nombre",
+    "-nombre": "-nombre",
+    "precio": "precio",
+    "-precio": "-precio",
+}
 
 
 # ------------------------------------------------------------------ utilidades
@@ -81,6 +91,19 @@ def _texto(valor, largo_maximo=LARGO_MAXIMO_TEXTO):
     return str(valor).strip()[:largo_maximo]
 
 
+def _decimal_param(valor, nombre):
+    """Convierte un parametro monetario; lanza ValueError si no es valido."""
+    if valor is None or str(valor).strip() == "":
+        return None
+    try:
+        numero = Decimal(str(valor).strip()[:20])
+    except (InvalidOperation, ValueError):
+        raise ValueError(nombre)
+    if numero < 0:
+        raise ValueError(nombre)
+    return numero
+
+
 # ------------------------------------------------------------------ endpoints
 @require_GET
 def health(request):
@@ -107,6 +130,22 @@ def productos(request):
     limite = _entero(request.GET.get("limit"), 10, 1, settings.API_MAX_RESULTADOS)
     desplazamiento = _entero(request.GET.get("offset"), 0, 0, 10000)
 
+    try:
+        precio_min = _decimal_param(request.GET.get("precio_min"), "precio_min")
+        precio_max = _decimal_param(request.GET.get("precio_max"), "precio_max")
+    except ValueError as exc:
+        return _error("parametro_invalido",
+                      f"El parametro {exc} debe ser un numero positivo.", 400)
+
+    if precio_min is not None and precio_max is not None and precio_min > precio_max:
+        return _error("parametro_invalido",
+                      "precio_min no puede ser mayor que precio_max.", 400)
+
+    orden = request.GET.get("orden", "nombre")
+    if orden not in ORDENES:
+        return _error("parametro_invalido",
+                      "El parametro orden admite: " + ", ".join(sorted(ORDENES)) + ".", 400)
+
     consulta = Producto.objects.filter(activo=True)
     if busqueda:
         consulta = consulta.filter(nombre__icontains=busqueda) | consulta.filter(
@@ -116,8 +155,12 @@ def productos(request):
         consulta = consulta.filter(categoria__iexact=categoria)
     if marca:
         consulta = consulta.filter(marca__iexact=marca)
+    if precio_min is not None:
+        consulta = consulta.filter(precio__gte=precio_min)
+    if precio_max is not None:
+        consulta = consulta.filter(precio__lte=precio_max)
 
-    consulta = consulta.distinct().order_by("nombre")
+    consulta = consulta.distinct().order_by(ORDENES[orden])
     total = consulta.count()
     pagina = consulta[desplazamiento:desplazamiento + limite]
 

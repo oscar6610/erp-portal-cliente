@@ -164,6 +164,55 @@ class ApiTests(BaseApi):
         self.assertEqual(respuesta.json()["estado"], "ok")
 
 
+class FiltrosTests(BaseApi):
+    """ERP-50: filtros de precio y orden del catalogo."""
+
+    def setUp(self):
+        super().setUp()
+        for codigo, nombre, precio in (
+            ("FLT-001", "Economico", 10000),
+            ("FLT-002", "Intermedio", 150000),
+            ("FLT-003", "Caro", 300000),
+        ):
+            Producto.objects.create(
+                codigo=codigo,
+                nombre=nombre,
+                categoria="Hogar",
+                marca="Tempo",
+                precio=precio,
+                stock=1,
+            )
+
+    def test_rango_de_precio(self):
+        respuesta = self.client.get(
+            "/api/v1/productos/?precio_min=100000&precio_max=260000", **self.cabecera
+        )
+        self.assertEqual(respuesta.status_code, 200)
+        precios = [Decimal(fila["precio"]) for fila in respuesta.json()["resultados"]]
+        self.assertEqual(precios, [Decimal("150000.00")])
+
+    def test_orden_descendente_por_precio(self):
+        respuesta = self.client.get("/api/v1/productos/?orden=-precio", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 200)
+        precios = [Decimal(fila["precio"]) for fila in respuesta.json()["resultados"]]
+        self.assertEqual(precios, sorted(precios, reverse=True))
+
+    def test_precio_no_numerico_responde_400(self):
+        respuesta = self.client.get("/api/v1/productos/?precio_min=abc", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertEqual(respuesta.json()["codigo"], "parametro_invalido")
+
+    def test_rango_invertido_responde_400(self):
+        respuesta = self.client.get(
+            "/api/v1/productos/?precio_min=300000&precio_max=1000", **self.cabecera
+        )
+        self.assertEqual(respuesta.status_code, 400)
+
+    def test_orden_no_permitido_responde_400(self):
+        respuesta = self.client.get("/api/v1/productos/?orden=precio;DROP", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 400)
+
+
 class SeguridadTests(BaseApi):
     def test_path_traversal_rechazado(self):
         respuesta = self.client.get(
