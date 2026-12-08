@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import views
+from . import api, views
 
 app_name = "portal"
 
@@ -15,4 +15,8 @@ urlpatterns = [
     path("registro/", views.registro, name="registro"),
     path("login/", views.login, name="login"),
     path("logout/", views.logout, name="logout"),
+    # Servicio web (API REST) para clientes externos
+    path("api/v1/productos/", api.productos, name="api_productos"),
+    path("api/v1/productos/<int:pk>/", api.producto, name="api_producto"),
+    path("api/v1/pedidos/<int:pk>/", api.pedido_estado, name="api_pedido"),
 ]

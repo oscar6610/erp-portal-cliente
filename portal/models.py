@@ -62,3 +62,24 @@ class DetallePedido(models.Model):
 
     def __str__(self):
         return f"{self.cantidad} x {self.producto.nombre}"
+
+
+class ApiToken(models.Model):
+    """Credencial de acceso al servicio web (API) del modulo.
+
+    La clave se entrega una sola vez al crearla y nunca se guarda en claro:
+    se conserva su hash SHA-256 y un prefijo para poder identificarla.
+    """
+
+    nombre = models.CharField(max_length=60, unique=True)
+    prefijo = models.CharField(max_length=12, db_index=True)
+    hash_clave = models.CharField(max_length=128)
+    activo = models.BooleanField(default=True)
+    creado = models.DateTimeField(auto_now_add=True)
+    ultimo_uso = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["nombre"]
+
+    def __str__(self):
+        return f"{self.nombre} ({self.prefijo}...)"
