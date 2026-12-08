@@ -23,7 +23,7 @@ coverage.xml
 htmlcov/
 
 # --- Artefactos del pipeline ---
-bandit.sarif
+bandit.json
 .pytest_cache/
 
 # --- Editores y sistema operativo ---
