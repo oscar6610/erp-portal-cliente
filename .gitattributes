@@ -1,0 +1,8 @@
+# Normalizacion de finales de linea: los scripts deben viajar con LF para
+# poder ejecutarse en el servidor de despliegue.
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf

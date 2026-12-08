@@ -1,9 +1,15 @@
 """Carga datos de prueba del Portal del Cliente.
 
+La clave de los clientes de prueba no se escribe en el codigo: se toma de la
+variable de entorno PRUEBA_CLAVE o se genera al azar y se muestra una sola vez.
+
 Uso:
     python manage.py crear_datos_prueba
+    PRUEBA_CLAVE=<clave> python manage.py crear_datos_prueba
 """
 
+import os
+import secrets
 from decimal import Decimal
 
 from django.contrib.auth.hashers import make_password
@@ -37,14 +43,21 @@ PRODUCTOS = [
 
 CLIENTES = [
     ("12345678-9", "Ana Perez", "ana.perez@example.com", "+56911111111",
-     "Av. Siempre Viva 742, Santiago", "clave123"),
+     "Av. Siempre Viva 742, Santiago"),
     ("98765432-1", "Bruno Diaz", "bruno.diaz@example.com", "+56922222222",
-     "Calle Falsa 123, Chillan", "clave456"),
+     "Calle Falsa 123, Chillan"),
 ]
 
 
 class Command(BaseCommand):
     help = "Crea productos y clientes de prueba para el prototipo"
+
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "--solo-productos",
+            action="store_true",
+            help="Carga unicamente el catalogo (no crea clientes ni contrasenas).",
+        )
 
     def handle(self, *args, **options):
         creados_p = 0
@@ -62,8 +75,17 @@ class Command(BaseCommand):
             )
             creados_p += int(creado)
 
+        if options.get("solo_productos"):
+            self.stdout.write(self.style.SUCCESS(
+                f"Productos nuevos: {creados_p} (total {Producto.objects.count()})"
+            ))
+            return
+
+        clave_env = os.environ.get("PRUEBA_CLAVE", "").strip()
+        clave = clave_env or secrets.token_urlsafe(12)
+
         creados_c = 0
-        for rut, nombre, correo, telefono, direccion, clave in CLIENTES:
+        for rut, nombre, correo, telefono, direccion in CLIENTES:
             _, creado = Cliente.objects.get_or_create(
                 rut=rut,
                 defaults={
@@ -80,4 +102,9 @@ class Command(BaseCommand):
             f"Productos nuevos: {creados_p} (total {Producto.objects.count()}) | "
             f"Clientes nuevos: {creados_c} (total {Cliente.objects.count()})"
         ))
-        self.stdout.write("Credenciales de prueba: 12345678-9 / clave123")
+
+        if creados_c and not clave_env:
+            self.stdout.write("")
+            self.stdout.write("Clave generada para los clientes de prueba (no se guarda en el codigo):")
+            self.stdout.write(f"    {clave}")
+            self.stdout.write("Para fijarla, exporta PRUEBA_CLAVE antes de volver a ejecutar el comando.")

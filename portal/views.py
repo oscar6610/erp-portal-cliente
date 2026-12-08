@@ -1,51 +1,48 @@
 """Vistas del Portal del Cliente (prototipo EVS2 - Equipo 4)."""
 
 from decimal import Decimal
+from pathlib import Path
 
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
-from django.db import connection
-from django.http import HttpResponse, JsonResponse
+from django.db.models import Q
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 
 from .models import Cliente, DetallePedido, Pedido, Producto
 
 
 def catalogo(request):
-    """Listado de productos con buscador y filtros por categoria y marca."""
-    q = request.GET.get("q", "")
-    categoria = request.GET.get("categoria", "")
-    marca = request.GET.get("marca", "")
+    """Listado de productos con buscador y filtros por categoria y marca.
 
-    sql = (
-        "SELECT id, codigo, nombre, categoria, marca, precio, stock "
-        "FROM portal_producto WHERE activo = 1"
-    )
+    Los filtros se aplican con el ORM, que parametriza la consulta: la entrada
+    del usuario nunca se concatena en el SQL.
+    """
+    q = request.GET.get("q", "").strip()[:80]
+    categoria = request.GET.get("categoria", "").strip()[:60]
+    marca = request.GET.get("marca", "").strip()[:60]
+
+    consulta = Producto.objects.filter(activo=True)
     if categoria:
-        sql += " AND categoria = '%s'" % categoria
+        consulta = consulta.filter(categoria__iexact=categoria)
     if marca:
-        sql += " AND marca = '%s'" % marca
+        consulta = consulta.filter(marca__iexact=marca)
     if q:
-        sql += " AND (nombre LIKE '%%%s%%' OR codigo LIKE '%%%s%%')" % (q, q)
-    sql += " ORDER BY nombre"
-
-    with connection.cursor() as cursor:
-        cursor.execute(sql)
-        filas = cursor.fetchall()
+        consulta = consulta.filter(Q(nombre__icontains=q) | Q(codigo__icontains=q))
+    consulta = consulta.order_by("nombre")
 
     productos = [
         {
-            "id": fila[0],
-            "codigo": fila[1],
-            "nombre": fila[2],
-            "categoria": fila[3],
-            "marca": fila[4],
-            "precio": fila[5],
-            "stock": fila[6],
+            "id": fila.id,
+            "codigo": fila.codigo,
+            "nombre": fila.nombre,
+            "categoria": fila.categoria,
+            "marca": fila.marca,
+            "precio": fila.precio,
+            "stock": fila.stock,
         }
-        for fila in filas
+        for fila in consulta
     ]
 
     return render(
@@ -178,7 +175,6 @@ def registro(request):
     return render(request, "portal/registro.html", {"error": error})
 
 
-@csrf_exempt
 def login(request):
     """Inicio de sesion de un cliente."""
     error = None
@@ -206,28 +202,49 @@ def logout(request):
     return redirect("portal:catalogo")
 
 
+@require_GET
 def descargar_ficha(request, pk):
-    """Entrega la ficha tecnica del producto."""
+    """Entrega la ficha tecnica del producto.
+
+    El nombre del archivo no se toma del cliente: se deriva del codigo del
+    producto y se comprueba que la ruta resuelta quede dentro de media/fichas.
+    """
     producto = get_object_or_404(Producto, pk=pk)
-    archivo = request.GET.get("archivo", producto.codigo + ".txt")
-    ruta = str(settings.MEDIA_ROOT) + "/fichas/" + archivo
+    nombre_esperado = f"{producto.codigo}.txt"
 
-    with open(ruta, "rb") as f:
-        contenido = f.read()
+    solicitado = request.GET.get("archivo")
+    if solicitado is not None and solicitado != nombre_esperado:
+        respuesta = HttpResponse("Solicitud invalida.", content_type="text/plain; charset=utf-8")
+        respuesta.status_code = 400
+        return respuesta
 
-    return HttpResponse(contenido, content_type="text/plain")
+    base = (Path(settings.MEDIA_ROOT) / "fichas").resolve()
+    ruta = (base / nombre_esperado).resolve()
+
+    if base not in ruta.parents or ruta.suffix != ".txt":
+        raise Http404("Ficha no disponible.")
+
+    try:
+        contenido = ruta.read_bytes()
+    except FileNotFoundError:
+        raise Http404("Ficha no disponible.")
+
+    respuesta = HttpResponse(contenido, content_type="text/plain; charset=utf-8")
+    respuesta["X-Content-Type-Options"] = "nosniff"
+    respuesta["Content-Disposition"] = f'inline; filename="{nombre_esperado}"'
+    return respuesta
 
 
 def sugerencias(request):
     """Sugerencias del buscador a partir del tercer caracter."""
-    termino = request.GET.get("termino", "")
+    termino = request.GET.get("termino", "").strip()[:40]
     resultados = []
 
     if len(termino) >= 3:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT nombre FROM portal_producto WHERE activo = 1 AND nombre LIKE '%%%s%%' LIMIT 5" % termino
-            )
-            resultados = [fila[0] for fila in cursor.fetchall()]
+        resultados = list(
+            Producto.objects.filter(activo=True, nombre__icontains=termino)
+            .order_by("nombre")
+            .values_list("nombre", flat=True)[:5]
+        )
 
     return JsonResponse({"termino": termino, "resultados": resultados})
