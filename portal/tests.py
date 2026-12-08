@@ -1,11 +1,16 @@
 """Pruebas del Portal del Cliente."""
 
+import hashlib
+import secrets
+import tempfile
 from decimal import Decimal
+from pathlib import Path
 
 from django.contrib.auth.hashers import make_password
-from django.test import TestCase
+from django.core.cache import cache
+from django.test import Client, TestCase, override_settings
 
-from .models import Cliente, Producto
+from .models import ApiToken, Cliente, Pedido, Producto
 
 
 class PortalTests(TestCase):
@@ -61,3 +66,189 @@ class PortalTests(TestCase):
         respuesta = self.client.get("/sugerencias/", {"termino": "produc"})
         self.assertEqual(respuesta.status_code, 200)
         self.assertEqual(respuesta.json()["resultados"], ["Producto de prueba"])
+
+
+def crear_token(nombre="cliente-pruebas"):
+    """Crea un token de API y devuelve la clave en claro (solo para la prueba)."""
+    clave = secrets.token_urlsafe(32)
+    ApiToken.objects.create(
+        nombre=nombre,
+        prefijo=clave[:8],
+        hash_clave=hashlib.sha256(clave.encode("utf-8")).hexdigest(),
+    )
+    return clave
+
+
+class BaseApi(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.producto = Producto.objects.create(
+            codigo="TST-001",
+            nombre="Producto de prueba",
+            categoria="Audio",
+            marca="Nordica",
+            precio=1000,
+            stock=5,
+            descripcion="Producto usado por las pruebas.",
+        )
+        cls.cliente = Cliente.objects.create(
+            rut="11111111-1",
+            nombre="Cliente Prueba",
+            correo="prueba@example.com",
+            password=make_password("clave-prueba"),
+        )
+        cls.pedido = Pedido.objects.create(cliente=cls.cliente, total=1000, estado="pendiente")
+
+    def setUp(self):
+        cache.clear()
+        self.clave = crear_token(f"cliente-{self._testMethodName}"[:60])
+        self.cabecera = {"HTTP_AUTHORIZATION": f"Token {self.clave}"}
+
+
+class ApiTests(BaseApi):
+    def test_sin_token_responde_401(self):
+        respuesta = self.client.get("/api/v1/productos/")
+        self.assertEqual(respuesta.status_code, 401)
+        self.assertEqual(respuesta.json()["codigo"], "no_autenticado")
+
+    def test_token_invalido_responde_401(self):
+        respuesta = self.client.get(
+            "/api/v1/productos/",
+            HTTP_AUTHORIZATION="Token " + "x" * 40,
+        )
+        self.assertEqual(respuesta.status_code, 401)
+        self.assertEqual(respuesta.json()["codigo"], "credencial_invalida")
+
+    def test_catalogo_con_token(self):
+        respuesta = self.client.get("/api/v1/productos/", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertIn("resultados", respuesta.json())
+
+    def test_limit_se_recorta_al_maximo(self):
+        respuesta = self.client.get("/api/v1/productos/?limit=9999", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertLessEqual(respuesta.json()["limit"], 20)
+
+    def test_limit_no_numerico_usa_valor_por_defecto(self):
+        respuesta = self.client.get("/api/v1/productos/?limit=abc", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.json()["limit"], 10)
+
+    def test_metodo_no_permitido(self):
+        respuesta = self.client.post("/api/v1/productos/", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 405)
+
+    def test_detalle_inexistente_responde_404(self):
+        respuesta = self.client.get("/api/v1/productos/999999/", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 404)
+
+    def test_pedido_no_expone_datos_personales(self):
+        respuesta = self.client.get(f"/api/v1/pedidos/{self.pedido.pk}/", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 200)
+        cuerpo = respuesta.content.decode("utf-8")
+        self.assertNotIn("Cliente Prueba", cuerpo)
+        self.assertNotIn("prueba@example.com", cuerpo)
+
+    @override_settings(API_MAX_POR_MINUTO=2)
+    def test_limite_de_peticiones(self):
+        for _ in range(2):
+            self.assertEqual(
+                self.client.get("/api/v1/productos/", **self.cabecera).status_code, 200
+            )
+        respuesta = self.client.get("/api/v1/productos/", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 429)
+
+    def test_sonda_de_disponibilidad(self):
+        respuesta = self.client.get("/healthz")
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.json()["estado"], "ok")
+
+
+class FiltrosTests(BaseApi):
+    """ERP-50: filtros de precio y orden del catalogo."""
+
+    def setUp(self):
+        super().setUp()
+        for codigo, nombre, precio in (
+            ("FLT-001", "Economico", 10000),
+            ("FLT-002", "Intermedio", 150000),
+            ("FLT-003", "Caro", 300000),
+        ):
+            Producto.objects.create(
+                codigo=codigo,
+                nombre=nombre,
+                categoria="Hogar",
+                marca="Tempo",
+                precio=precio,
+                stock=1,
+            )
+
+    def test_rango_de_precio(self):
+        respuesta = self.client.get(
+            "/api/v1/productos/?precio_min=100000&precio_max=260000", **self.cabecera
+        )
+        self.assertEqual(respuesta.status_code, 200)
+        precios = [Decimal(fila["precio"]) for fila in respuesta.json()["resultados"]]
+        self.assertEqual(precios, [Decimal("150000.00")])
+
+    def test_orden_descendente_por_precio(self):
+        respuesta = self.client.get("/api/v1/productos/?orden=-precio", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 200)
+        precios = [Decimal(fila["precio"]) for fila in respuesta.json()["resultados"]]
+        self.assertEqual(precios, sorted(precios, reverse=True))
+
+    def test_precio_no_numerico_responde_400(self):
+        respuesta = self.client.get("/api/v1/productos/?precio_min=abc", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertEqual(respuesta.json()["codigo"], "parametro_invalido")
+
+    def test_rango_invertido_responde_400(self):
+        respuesta = self.client.get(
+            "/api/v1/productos/?precio_min=300000&precio_max=1000", **self.cabecera
+        )
+        self.assertEqual(respuesta.status_code, 400)
+
+    def test_orden_no_permitido_responde_400(self):
+        respuesta = self.client.get("/api/v1/productos/?orden=precio;DROP", **self.cabecera)
+        self.assertEqual(respuesta.status_code, 400)
+
+
+class SeguridadTests(BaseApi):
+    def test_path_traversal_rechazado(self):
+        respuesta = self.client.get(
+            f"/producto/{self.producto.pk}/ficha-tecnica/?archivo=../../.env"
+        )
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertNotIn(b"DJANGO_SECRET_KEY", respuesta.content)
+
+    def test_ficha_tecnica_legitima(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            fichas = Path(carpeta) / "fichas"
+            fichas.mkdir()
+            (fichas / f"{self.producto.codigo}.txt").write_text(
+                "Ficha del producto", encoding="utf-8"
+            )
+            with override_settings(MEDIA_ROOT=Path(carpeta)):
+                respuesta = self.client.get(f"/producto/{self.producto.pk}/ficha-tecnica/")
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertIn(b"Ficha del producto", respuesta.content)
+
+    def test_busqueda_con_comilla_no_rompe(self):
+        respuesta = self.client.get("/", {"q": "x'"})
+        self.assertEqual(respuesta.status_code, 200)
+
+    def test_busqueda_no_inyecta_sql(self):
+        respuesta = self.client.get("/", {"q": "x%' OR 1=1) -- "})
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertNotIn("Producto de prueba", respuesta.content.decode("utf-8"))
+
+    def test_xss_reflejado_se_escapa(self):
+        respuesta = self.client.get("/", {"q": "<script>alert(1)</script>"})
+        cuerpo = respuesta.content.decode("utf-8")
+        self.assertNotIn("<script>alert(1)</script>", cuerpo)
+        self.assertIn("&lt;script&gt;", cuerpo)
+
+    def test_login_exige_token_csrf(self):
+        cliente = Client(enforce_csrf_checks=True)
+        respuesta = cliente.post("/login/", {"rut": "11111111-1", "password": "x"})
+        self.assertEqual(respuesta.status_code, 403)

@@ -22,6 +22,10 @@ staticfiles/
 coverage.xml
 htmlcov/
 
+# --- Artefactos del pipeline ---
+bandit.sarif
+.pytest_cache/
+
 # --- Editores y sistema operativo ---
 .vscode/
 .idea/

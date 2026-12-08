@@ -1,0 +1,145 @@
+name: Integración continua y despliegue
+
+# Se ejecuta en cada solicitud de cambio hacia main y en cada push a main.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Valores exclusivos para el entorno de integración: no son secretos reales.
+  DJANGO_SECRET_KEY: "clave-de-integracion-continua-solo-para-pruebas-0123456789"
+  DJANGO_ALLOWED_HOSTS: "localhost,127.0.0.1,testserver"
+  DJANGO_HSTS_SECONDS: "31536000"
+  DB_ENGINE: "sqlite"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  calidad:
+    name: Pruebas y verificación de Django
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verificar la configuración de producción
+        env:
+          DJANGO_DEBUG: "0"
+        run: python manage.py check --deploy
+
+      - name: Comprobar que no falten migraciones
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Ejecutar las pruebas
+        env:
+          DJANGO_DEBUG: "1"
+        run: python manage.py test portal -v 2
+
+      - name: Recolectar archivos estáticos
+        run: python manage.py collectstatic --noinput
+
+  seguridad:
+    name: Análisis estático de seguridad
+    runs-on: ubuntu-latest
+    needs: calidad
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar las herramientas de análisis
+        run: |
+          pip install -r requirements.txt
+          pip install bandit pip-audit
+
+      # Gate: si Bandit encuentra un hallazgo de severidad media o superior,
+      # el paso falla y la solicitud de cambio no puede fusionarse.
+      - name: Análisis estático con Bandit (bloqueante)
+        run: bandit -r portal config -x portal/tests.py -ll -f txt
+
+      - name: Generar el reporte SARIF
+        if: always()
+        run: bandit -r portal config -x portal/tests.py -ll -f sarif -o bandit.sarif || true
+
+      - name: Auditoría de dependencias (informativa)
+        run: pip-audit -r requirements.txt || true
+
+      - name: Publicar el reporte de Bandit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-bandit
+          path: bandit.sarif
+
+      # SonarCloud es opcional: se activa cuando existe el secreto SONAR_TOKEN
+      # y el repositorio tiene la variable SONAR_ACTIVO en "true".
+      - name: Análisis con SonarCloud
+        if: vars.SONAR_ACTIVO == 'true'
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: https://sonarcloud.io
+
+  despliegue:
+    name: Despliegue en Render
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [calidad, seguridad]
+    runs-on: ubuntu-latest
+    environment:
+      name: produccion
+      url: https://${{ vars.URL_PRODUCCION }}
+    steps:
+      - name: Solicitar el despliegue
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$HOOK" ]; then
+            echo "::error::Falta el secreto RENDER_DEPLOY_HOOK en el repositorio."
+            exit 1
+          fi
+          curl -fsS -X POST "$HOOK" > /dev/null
+          echo "Despliegue solicitado a Render."
+
+      - name: Verificar la URL pública
+        env:
+          URL: https://${{ vars.URL_PRODUCCION }}
+        run: |
+          for intento in $(seq 1 40); do
+            if curl -fsS "$URL/healthz" | grep -q '"ok"'; then
+              echo "El servicio respondió en el intento $intento."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::El servicio no respondió en el tiempo esperado."
+          exit 1

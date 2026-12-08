@@ -17,7 +17,11 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import include, path
 
+from portal import api as portal_api
+
 urlpatterns = [
     path("admin/", admin.site.urls),
+    # Sonda de disponibilidad para el proveedor de nube
+    path("healthz", portal_api.health, name="healthz"),
     path("", include("portal.urls")),
 ]
