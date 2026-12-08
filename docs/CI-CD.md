@@ -30,7 +30,7 @@ Al abrir o actualizar un *pull request* hacia `main`, el flujo
 | Paso | Comando | Qué impide |
 |---|---|---|
 | Análisis estático (**gate**) | `bandit -r portal config -x portal/tests.py -ll` | Fusionar código con un hallazgo de severidad media o superior |
-| Reporte | `bandit ... -f sarif` | — (artefacto descargable) |
+| Reporte | `bandit ... -f json` | — (artefacto descargable) |
 | Dependencias | `pip-audit -r requirements.txt` | Informativo: no bloquea |
 | SonarCloud | `SonarSource/sonarqube-scan-action` | Solo si `SONAR_ACTIVO = true` y existe `SONAR_TOKEN` |
 

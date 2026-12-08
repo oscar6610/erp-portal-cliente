@@ -87,9 +87,9 @@ jobs:
       - name: Análisis estático con Bandit (bloqueante)
         run: bandit -r portal config -x portal/tests.py -ll -f txt
 
-      - name: Generar el reporte SARIF
+      - name: Generar el reporte del análisis
         if: always()
-        run: bandit -r portal config -x portal/tests.py -ll -f sarif -o bandit.sarif || true
+        run: bandit -r portal config -x portal/tests.py -ll -f json -o bandit.json || true
 
       - name: Auditoría de dependencias (informativa)
         run: pip-audit -r requirements.txt || true
@@ -99,7 +99,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: reporte-bandit
-          path: bandit.sarif
+          path: bandit.json
 
       # SonarCloud es opcional: se activa cuando existe el secreto SONAR_TOKEN
       # y el repositorio tiene la variable SONAR_ACTIVO en "true".
