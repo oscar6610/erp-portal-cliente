@@ -1,13 +1,18 @@
 """Pruebas del Portal del Cliente."""
 
 import hashlib
+import os
 import secrets
 import tempfile
 from decimal import Decimal
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 from django.contrib.auth.hashers import make_password
 from django.core.cache import cache
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import Client, TestCase, override_settings
 
 from .models import ApiToken, Cliente, Pedido, Producto
@@ -252,3 +257,41 @@ class SeguridadTests(BaseApi):
         cliente = Client(enforce_csrf_checks=True)
         respuesta = cliente.post("/login/", {"rut": "11111111-1", "password": "x"})
         self.assertEqual(respuesta.status_code, 403)
+
+
+class TokenEntornoTests(TestCase):
+    """ERP-52: registro del token inicial desde una variable de entorno."""
+
+    CLAVE = "clave-inicial-de-prueba-con-largo-suficiente"
+
+    def _crear(self, salida=None):
+        return call_command(
+            "crear_token_api",
+            "cliente-movil",
+            desde_entorno=True,
+            stdout=salida or StringIO(),
+        )
+
+    def test_crea_el_token_desde_la_variable(self):
+        with patch.dict(os.environ, {"API_TOKEN_INICIAL": self.CLAVE}):
+            self._crear()
+        token = ApiToken.objects.get(nombre="cliente-movil")
+        self.assertEqual(token.prefijo, self.CLAVE[:8])
+        self.assertTrue(token.activo)
+
+    def test_no_duplica_el_token(self):
+        with patch.dict(os.environ, {"API_TOKEN_INICIAL": self.CLAVE}):
+            self._crear()
+            self._crear()
+        self.assertEqual(ApiToken.objects.filter(nombre="cliente-movil").count(), 1)
+
+    def test_no_muestra_la_clave(self):
+        salida = StringIO()
+        with patch.dict(os.environ, {"API_TOKEN_INICIAL": self.CLAVE}):
+            self._crear(salida)
+        self.assertNotIn(self.CLAVE, salida.getvalue())
+
+    def test_sin_variable_falla(self):
+        os.environ.pop("API_TOKEN_INICIAL", None)
+        with self.assertRaises(CommandError):
+            self._crear()
