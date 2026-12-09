@@ -186,6 +186,8 @@ def login(request):
 
         cliente = Cliente.objects.filter(rut=rut).first()
         if cliente and cliente.password and check_password(clave, cliente.password):
+            # Renueva la clave de sesion sin perder el carrito anonimo.
+            request.session.cycle_key()
             request.session["cliente_id"] = cliente.id
             request.session["cliente_nombre"] = cliente.nombre
             if siguiente:
@@ -196,6 +198,7 @@ def login(request):
     return render(request, "portal/login.html", {"error": error})
 
 
+@require_POST
 def logout(request):
     """Cierra la sesion del cliente."""
     request.session.flush()

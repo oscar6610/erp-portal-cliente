@@ -52,6 +52,20 @@ class PortalTests(TestCase):
         self.assertEqual(respuesta.status_code, 302)
         self.assertEqual(self.client.session.get("cliente_id"), self.cliente.id)
 
+    def test_login_rota_sesion_y_conserva_carrito(self):
+        session = self.client.session
+        session["carrito"] = {str(self.producto.id): 2}
+        session.save()
+        clave_anterior = session.session_key
+
+        respuesta = self.client.post(
+            "/login/", {"rut": "11111111-1", "password": "clave-prueba"}
+        )
+
+        self.assertEqual(respuesta.status_code, 302)
+        self.assertNotEqual(self.client.session.session_key, clave_anterior)
+        self.assertEqual(self.client.session["carrito"], {str(self.producto.id): 2})
+
     def test_login_con_credenciales_incorrectas(self):
         respuesta = self.client.post(
             "/login/", {"rut": "11111111-1", "password": "mala"}
@@ -66,6 +80,32 @@ class PortalTests(TestCase):
         respuesta = self.client.get("/carrito/")
         self.assertEqual(respuesta.status_code, 200)
         self.assertEqual(respuesta.context["total"], Decimal("3000.00"))
+
+    def test_logout_exige_post_csrf_y_revoca_acceso_a_pedido(self):
+        self.client.post(
+            "/login/", {"rut": "11111111-1", "password": "clave-prueba"}
+        )
+        cliente_csrf = Client(enforce_csrf_checks=True)
+        cliente_csrf.cookies.update(self.client.cookies)
+
+        respuesta_get = cliente_csrf.get("/logout/")
+        self.assertEqual(respuesta_get.status_code, 405)
+        respuesta_sin_csrf = cliente_csrf.post("/logout/")
+        self.assertEqual(respuesta_sin_csrf.status_code, 403)
+
+        cliente_csrf.get("/")
+        respuesta_post = cliente_csrf.post(
+            "/logout/",
+            {"csrfmiddlewaretoken": cliente_csrf.cookies["csrftoken"].value},
+        )
+        self.assertEqual(respuesta_post.status_code, 302)
+        self.assertIsNone(cliente_csrf.session.get("cliente_id"))
+        pedido = Pedido.objects.create(cliente=self.cliente, total=1000)
+        token = crear_token("prueba-logout")
+        respuesta = cliente_csrf.get(
+            f"/api/v1/pedidos/{pedido.pk}/", HTTP_AUTHORIZATION=f"Token {token}"
+        )
+        self.assertEqual(respuesta.status_code, 401)
 
     def test_sugerencias_devuelve_json(self):
         respuesta = self.client.get("/sugerencias/", {"termino": "produc"})
@@ -148,11 +188,61 @@ class ApiTests(BaseApi):
         self.assertEqual(respuesta.status_code, 404)
 
     def test_pedido_no_expone_datos_personales(self):
+        self.client.post(
+            "/login/", {"rut": "11111111-1", "password": "clave-prueba"}
+        )
         respuesta = self.client.get(f"/api/v1/pedidos/{self.pedido.pk}/", **self.cabecera)
         self.assertEqual(respuesta.status_code, 200)
         cuerpo = respuesta.content.decode("utf-8")
         self.assertNotIn("Cliente Prueba", cuerpo)
         self.assertNotIn("prueba@example.com", cuerpo)
+
+    def test_pedido_de_otro_cliente_responde_404_generico(self):
+        otro = Cliente.objects.create(
+            rut="33333333-3",
+            nombre="Otro Cliente",
+            correo="otro@example.com",
+            password=make_password("otra-clave"),
+        )
+        pedido_ajeno = Pedido.objects.create(cliente=otro, total=2000)
+        self.client.post(
+            "/login/", {"rut": "11111111-1", "password": "clave-prueba"}
+        )
+
+        respuesta_ajeno = self.client.get(
+            f"/api/v1/pedidos/{pedido_ajeno.pk}/", **self.cabecera
+        )
+        respuesta_inexistente = self.client.get(
+            "/api/v1/pedidos/999999/", **self.cabecera
+        )
+
+        self.assertEqual(respuesta_ajeno.status_code, 404)
+        self.assertEqual(respuesta_ajeno.json(), respuesta_inexistente.json())
+
+
+    def test_pedido_no_cachea_200_401_y_404(self):
+        respuesta_401 = self.client.get(
+            f"/api/v1/pedidos/{self.pedido.pk}/", **self.cabecera
+        )
+        self.client.post(
+            "/login/", {"rut": "11111111-1", "password": "clave-prueba"}
+        )
+        respuesta_200 = self.client.get(
+            f"/api/v1/pedidos/{self.pedido.pk}/", **self.cabecera
+        )
+        respuesta_404 = self.client.get(
+            "/api/v1/pedidos/999999/", **self.cabecera
+        )
+
+        self.assertEqual(respuesta_401.status_code, 401)
+        self.assertEqual(respuesta_200.status_code, 200)
+        self.assertEqual(respuesta_404.status_code, 404)
+        for respuesta in (respuesta_401, respuesta_200, respuesta_404):
+            self.assertEqual(respuesta["Cache-Control"], "no-store")
+        self.assertEqual(
+            respuesta_404.json(),
+            {"error": "Pedido no encontrado.", "codigo": "no_encontrado"},
+        )
 
     @override_settings(API_MAX_POR_MINUTO=2)
     def test_limite_de_peticiones(self):
@@ -167,6 +257,50 @@ class ApiTests(BaseApi):
         respuesta = self.client.get("/healthz")
         self.assertEqual(respuesta.status_code, 200)
         self.assertEqual(respuesta.json()["estado"], "ok")
+
+
+class PedidoAutorizacionSinPedidosTests(TestCase):
+    def setUp(self):
+        self.clave = crear_token("cliente-sin-pedidos")
+        Cliente.objects.create(
+            rut="22222222-2",
+            nombre="Cliente Sin Pedidos",
+            correo="sin-pedidos@example.com",
+            password=make_password("clave-sintetica"),
+        )
+
+    def test_pedido_sin_sesion_responde_401_con_db_sin_pedidos(self):
+        respuesta = self.client.get(
+            "/api/v1/pedidos/999999/",
+            HTTP_AUTHORIZATION=f"Token {self.clave}",
+        )
+        self.assertEqual(respuesta.status_code, 401)
+        self.assertEqual(respuesta.json()["codigo"], "no_autenticado")
+
+
+class PedidoAutorizacionConjuntoVacioTests(TestCase):
+    def setUp(self):
+        self.clave = crear_token("cliente-conjunto-vacio")
+        Cliente.objects.create(
+            rut="44444444-4",
+            nombre="Cliente Conjunto Vacio",
+            correo="conjunto-vacio@example.com",
+            password=make_password("clave-vacia"),
+        )
+
+    def test_pedido_fuera_del_conjunto_autorizado_responde_404_generico(self):
+        self.client.post(
+            "/login/", {"rut": "44444444-4", "password": "clave-vacia"}
+        )
+        respuesta = self.client.get(
+            "/api/v1/pedidos/999999/",
+            HTTP_AUTHORIZATION=f"Token {self.clave}",
+        )
+        self.assertEqual(respuesta.status_code, 404)
+        self.assertEqual(
+            respuesta.json(),
+            {"error": "Pedido no encontrado.", "codigo": "no_encontrado"},
+        )
 
 
 class FiltrosTests(BaseApi):

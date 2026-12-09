@@ -111,9 +111,14 @@ def health(request):
     return JsonResponse({"estado": "ok"})
 
 
-# La API se autentica con la cabecera Authorization, que el navegador no
-# adjunta sola: no hay cookie de sesion que proteger, por eso las vistas
-# eximen CSRF y responden 405 (en vez de 403) a los metodos no permitidos.
+# El catalogo de la API es token-only: el navegador no adjunta esa cabecera
+# por si solo. El endpoint de pedidos, ademas, valida la sesion del cliente
+# para limitar cada pedido a su propietario.
+
+
+def _sin_cache(respuesta):
+    respuesta["Cache-Control"] = "no-store"
+    return respuesta
 
 
 @csrf_exempt
@@ -213,16 +218,23 @@ def pedido_estado(request, pk):
     """Estado de un pedido, sin datos personales del cliente."""
     token, error = _autenticar(request)
     if error:
-        return error
+        return _sin_cache(error)
 
-    pedido = Pedido.objects.filter(pk=pk).first()
+    cliente_id = request.session.get("cliente_id")
+    if not cliente_id:
+        return _sin_cache(
+            _error("no_autenticado", "Se requiere una sesion de cliente.", 401)
+        )
+
+    pedido = Pedido.objects.filter(pk=pk, cliente_id=cliente_id).first()
     if pedido is None:
-        return _error("no_encontrado", "Pedido no encontrado.", 404)
+        return _sin_cache(_error("no_encontrado", "Pedido no encontrado.", 404))
 
-    return JsonResponse({
+    respuesta = JsonResponse({
         "pedido": pedido.id,
         "estado": pedido.estado,
         "fecha": pedido.fecha.isoformat(),
         "total": str(pedido.total),
         "lineas": pedido.detalles.count(),
     })
+    return _sin_cache(respuesta)
